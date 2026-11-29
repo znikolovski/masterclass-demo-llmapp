@@ -62,7 +62,10 @@ describe('optional customer telemetry', () => {
     })).toEqual({ adventureCategory: 'climbing', journeyStage: 'planning' });
     expect(audienceSignal('get_shop_cart', {}, { structuredContent: { cart: {} } })).toBeNull();
     expect(audienceSignal('discover_adventures', {}, {
-      structuredContent: { adventures: [] },
+      structuredContent: { adventures: [{ activity: 'Climbing' }] },
+    })).toBeNull();
+    expect(audienceSignal('discover_adventures', { activity: 'any' }, {
+      structuredContent: { adventures: [{ activity: 'Climbing' }] },
     })).toBeNull();
   });
 

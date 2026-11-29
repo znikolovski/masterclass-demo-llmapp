@@ -270,11 +270,14 @@ function normalizedCategory(value) {
   return CATEGORY_ALIASES.get(text);
 }
 
-function categoryFrom(args, result) {
+function categoryFrom(args, result, { includeResult = true } = {}) {
   const item = result?.structuredContent;
   const candidates = [
-    args?.category, args?.activity, item?.activity, item?.category,
-    item?.adventures?.[0]?.activity, item?.adventures?.[0]?.category,
+    args?.category, args?.activity,
+    ...(includeResult ? [
+      item?.activity, item?.category,
+      item?.adventures?.[0]?.activity, item?.adventures?.[0]?.category,
+    ] : []),
   ];
   const category = candidates.map(normalizedCategory).find(Boolean);
   if (category) return category;
@@ -289,7 +292,7 @@ function audienceSignal(toolName, args, result) {
   ]);
   if (toolName === 'discover_adventures'
     && result?.structuredContent?.adventures?.length) {
-    const adventureCategory = categoryFrom(args, result);
+    const adventureCategory = categoryFrom(args, result, { includeResult: false });
     return adventureCategory ? { adventureCategory, journeyStage: 'inspiration' } : null;
   }
   if (planningTools.has(toolName) && !result?.structuredContent?.error) {
