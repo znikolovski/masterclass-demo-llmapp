@@ -785,17 +785,35 @@ items and `ranked` on the structured result. Download the updated `actions.json`
 for local MCP validation, deploy the handler, and refresh the host's tool discovery
 so it no longer caches the old required-input schema.
 
-Optional customer analytics is **OFF**. The runtime contract currently provides no verified explicit
-collection-consent signal; login, cart scope, host/session metadata, caller headers and an `idLinkage`
-grant are not collection consent. `actions/lib/analytics.js` sends no live or backdated Edge requests
-and preserves tool results. Synthetic `xdm.web.webPageDetails`/`pageViews` were removed.
+Optional broad customer/MCP analytics remains **OFF**. Login, cart scope, host/session metadata and
+caller headers are not collection consent. The narrow AAM audience adapter is different: successful
+adventure discovery and explicit planning tools may send canonical interest/planning signals only
+when the authenticated caller's current, server-issued `idLinkage` lease is restored and rechecked.
+That lease is issued by Commerce only after the shopper's separate, unchecked WKND account opt-in:
+`https://wknd-adventures.run.place/account#identity-linking`. Meta Muse and other MCP clients need no
+widget. A signed-in caller without an available lease receives `_meta.wkndAudience` with the account
+preference URL; the adapter sends nothing to Edge.
 
 The existing payload builder and mappings remain available for local dry-run inspection only.
 Datastream variables or fallback configuration do not enable collection.
 
 Before runtime registration, `entry.js` applies `sendsEdgeEvent: false` to every UI-generated action
-using the runtime's existing opt-out. This prevents its automatic customer Edge event from bypassing
-the disabled custom sender; other tool metadata, Variables and authentication are unchanged.
+using the runtime's existing opt-out. This prevents generic runtime telemetry from bypassing the
+narrow, consent-gated adapter; other tool metadata, Variables and authentication are unchanged.
+
+The adapter sends only the existing canonical AAM fields:
+
+- `page.environment=production`
+- `page.adventureCategory` from the tool's explicit activity/category or resolved adventure
+- `page.journeyStage=inspiration` for successful discovery; `planning` for route briefing, gear
+  checklist, or permits/access
+- the authenticated `wkndCustomerId` server alias and `web.webpagedetails.pageViews`
+
+It does not send prompts, conversation text, model output, cart data or arbitrary tool calls. A
+successful Edge HTTP response is reported as `collected`, **not qualified**: AAM must evaluate the
+trait and segment, and downstream delivery/membership still requires separate proof. Withdrawal is
+checked through a fresh lease; an MCP call after withdrawal sends no new signal. This flow does not
+promise immediate removal of previously collected data.
 
 ### Backfilling a week of report data
 
