@@ -33,6 +33,32 @@ describe('Production person binding', () => {
         expect(binding).toEqual(granted().binding)
         expect(global.fetch.mock.calls.map(([url, options]) => [url, JSON.parse(options.body)]))
             .toEqual([[endpoint, { op: 'person-binding' }], [endpoint, { op: 'person-status' }]])
+    })
+
+    test('returns explicit audience collection states without manufacturing consent', async () => {
+        global.fetch = jest.fn()
+            .mockResolvedValueOnce({
+                ok: true,
+                json: async () => ({ ...granted(), consent: 'absent', binding: null }),
+            })
+            .mockResolvedValueOnce({
+                ok: true,
+                json: async () => ({ ...granted(), consent: 'withdrawn', binding: null }),
+            })
+        await expect(commerce.audienceConsent(shopper())).resolves.toEqual({
+            consent: 'absent', binding: null,
+        })
+        await expect(commerce.audienceConsent(shopper())).resolves.toEqual({
+            consent: 'withdrawn', binding: null,
+        })
+    })
+
+    test('fresh audience consent requires the same server-issued lease on both reads', async () => {
+        global.fetch = jest.fn().mockResolvedValue({ ok: true, json: async () => granted() })
+        await expect(commerce.audienceConsent(shopper())).resolves.toEqual({
+            consent: 'granted', binding: granted().binding,
+        })
+        expect(global.fetch).toHaveBeenCalledTimes(2)
         const claims = global.fetch.mock.calls.map(([, options]) => {
             expect(options).toMatchObject({ cache: 'no-store', redirect: 'error' })
             expect(options.headers['X-WKND-Delegation']).toBe('mcp')

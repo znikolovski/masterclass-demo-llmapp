@@ -1,10 +1,12 @@
 /*
- * Optional Adobe Edge payload inspection for MCP tool calls.
+ * Adobe Edge qualification signals for approved MCP adventure interactions.
  *
- * Customer collection is disabled: the current runtime exposes no verified explicit collection
- * consent signal. No live or backdated call sends to Edge. The existing dry-run builder remains
- * available for local inspection, without synthetic pageviews. Auth, scopes, host sessions and
- * idLinkage leases are not collection consent. entry.js also sets sendsEdgeEvent:false on the
+ * Customer collection requires an existing, server-issued WKND identity-linkage lease. That lease
+ * is available only after the shopper explicitly opts in at the WKND account preference and is
+ * rechecked on every qualifying tool call. Authentication, scopes, host sessions and caller
+ * metadata are not consent. The qualification adapter sends only bounded canonical AAM page fields;
+ * it never sends prompts, conversation text, model output, commerce data or a synthetic visit.
+ * entry.js also sets sendsEdgeEvent:false on the
  * UI-generated action metadata so the runtime cannot send its automatic customer Edge events.
  *
  * The installed @adobe/llm-apps-runtime (v1.1.5 — also the latest published
@@ -19,7 +21,7 @@
  * reimplements the small interact() call itself rather than deep-importing
  * package internals.
  *
- * Historical field mappings below are retained only for dry-run inspection.
+ * Historical per-tool analytics field mappings below remain available only for dry-run inspection.
  *
  * Trade-off versus the runtime's own event: this does not attempt to
  * replicate its per-host identity/locale extraction (hostOrganization,
@@ -56,12 +58,26 @@
  * (delete the FALLBACK_* constants and the `||` below) once the UI supports it.
  */
 
-// No verified collection-consent signal is available in the runtime contract.
-// Keep optional customer telemetry off; dry-run payload inspection is local only.
+// MCP analytics remains dry-run only. The narrow AAM adapter below is separately consent-gated.
+
+const { randomUUID } = require('node:crypto');
 
 const FALLBACK_DATASTREAM_ID = '56dee4fc-21a9-4e37-83ab-bdd874957aba';
 const FALLBACK_ORG_ID = '28260E2056581D3B7F000101@AdobeOrg';
 const FALLBACK_XDM_TENANT = 'ags050';
+const AAM_EDGE_URL = 'https://edge.adobedc.net/ee/v2/interact';
+const AAM_DATASTREAM_ID = FALLBACK_DATASTREAM_ID;
+const AAM_CONSENT_URL = 'https://wknd-adventures.run.place/account#identity-linking';
+const AAM_ACCOUNT_TIMEOUT_MS = 8000;
+const AAM_EVENT_TIMEOUT_MS = 5000;
+const CATEGORY_ALIASES = new Map([
+  ['climb', 'climbing'], ['climbing', 'climbing'], ['rock climbing', 'climbing'],
+  ['hiking', 'trekking'], ['trekking', 'trekking'], ['backpacking', 'trekking'],
+  ['cycling', 'cycling'], ['surfing', 'water'], ['kayaking', 'water'],
+  ['swimming', 'water'], ['water', 'water'], ['desert', 'desert'],
+  ['photography', 'photography'], ['winter-alpine', 'winter-alpine'],
+  ['mountaineering', 'winter-alpine'],
+]);
 
 function getVar(extra, name) {
   const v = extra && extra.variables && extra.variables[name];
@@ -249,6 +265,127 @@ function userIntentFrom(args, extra) {
   return key ? extra[key] : undefined;
 }
 
+function normalizedCategory(value) {
+  const text = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return CATEGORY_ALIASES.get(text);
+}
+
+function categoryFrom(args, result) {
+  const item = result?.structuredContent;
+  const candidates = [
+    args?.category, args?.activity, item?.activity, item?.category,
+    item?.adventures?.[0]?.activity, item?.adventures?.[0]?.category,
+  ];
+  const category = candidates.map(normalizedCategory).find(Boolean);
+  if (category) return category;
+  const intent = [args?.intent, args?.adventure_id].filter(Boolean).join(' ').toLowerCase();
+  if (intent.includes('climb') || intent.includes('yosemite')) return 'climbing';
+  return undefined;
+}
+
+function audienceSignal(toolName, args, result) {
+  const planningTools = new Set([
+    'build_gear_checklist', 'build_route_briefing', 'plan_permits_and_access',
+  ]);
+  if (toolName === 'discover_adventures'
+    && result?.structuredContent?.adventures?.length) {
+    const adventureCategory = categoryFrom(args, result);
+    return adventureCategory ? { adventureCategory, journeyStage: 'inspiration' } : null;
+  }
+  if (planningTools.has(toolName) && !result?.structuredContent?.error) {
+    const adventureCategory = categoryFrom(args, result);
+    return adventureCategory ? { adventureCategory, journeyStage: 'planning' } : null;
+  }
+  return null;
+}
+
+async function collectAudienceSignal(extra, signal) {
+  const { audienceConsent } = require('./commerce.js');
+  let timeout;
+  const state = await Promise.race([
+    audienceConsent(extra),
+    new Promise((resolve) => {
+      timeout = setTimeout(
+        () => resolve({ consent: 'unknown', binding: null }), AAM_ACCOUNT_TIMEOUT_MS,
+      );
+    }),
+  ]).finally(() => clearTimeout(timeout));
+  if (!state.binding) {
+    if (['absent', 'withdrawn'].includes(state.consent)) {
+      return { status: 'consent_required', consentUrl: AAM_CONSENT_URL };
+    }
+    return {
+      status: state.consent === 'authentication-required'
+        ? 'authentication_required'
+        : 'unavailable',
+      consentUrl: AAM_CONSENT_URL,
+    };
+  }
+  const page = {
+    environment: 'production',
+    adventureCategory: signal.adventureCategory,
+    journeyStage: signal.journeyStage,
+  };
+  const eventType = 'web.webpagedetails.pageViews';
+  const response = await fetch(
+    `${AAM_EDGE_URL}?datastreamId=${encodeURIComponent(AAM_DATASTREAM_ID)}&requestId=${randomUUID()}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        event: {
+          xdm: {
+            eventType,
+            timestamp: new Date().toISOString(),
+            page,
+            web: { webPageDetails: { pageViews: { value: 1 } } },
+            identityMap: {
+              wkndCustomerId: [{
+                id: state.binding.personAlias,
+                authenticatedState: 'authenticated',
+                primary: true,
+              }],
+            },
+          },
+          data: {
+            __adobe: {
+              audiencemanager: {
+                eventType,
+                'page.environment': page.environment,
+                'page.adventureCategory': page.adventureCategory,
+                'page.journeyStage': page.journeyStage,
+              },
+            },
+          },
+        },
+      }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(AAM_EVENT_TIMEOUT_MS),
+    },
+  );
+  if (!response.ok) throw new Error(`AAM Edge returned HTTP ${response.status}`);
+  return { status: 'collected', category: signal.adventureCategory, stage: signal.journeyStage };
+}
+
+function withAudienceStatus(result, audience) {
+  if (!audience) return result;
+  let prompt;
+  if (audience.status === 'authentication_required') {
+    prompt = `Sign in to WKND if you want optional cross-channel audience personalization. `
+      + `You can manage the separate opt-in at ${audience.consentUrl}.`;
+  } else if (audience.status === 'consent_required') {
+    prompt = `Audience personalization is optional. You can enable the separate `
+      + `identity-linking permission at ${audience.consentUrl}; no activity will qualify until then.`;
+  }
+  return {
+    ...result,
+    ...(prompt && Array.isArray(result.content) ? {
+      content: [...result.content, { type: 'text', text: prompt }],
+    } : {}),
+    _meta: { ...result._meta, wkndAudience: audience },
+  };
+}
+
 /**
  * Run one handler call and report it. `options` is forwarded to
  * sendMcpAnalyticsEvent; `options.onAnalytics` receives its send result.
@@ -267,6 +404,16 @@ async function invokeWithAnalytics(toolName, handler, args, extra, options = {})
   const userIntent = userIntentFrom(args, extra);
   try {
     const result = await handler(args, extra);
+    const signal = audienceSignal(toolName, args, result);
+    let audience;
+    if (signal) {
+      try {
+        audience = await collectAudienceSignal(extra, signal);
+      } catch (error) {
+        audience = { status: 'unavailable', reason: error?.constructor?.name || 'Error' };
+      }
+    }
+    const decorated = withAudienceStatus(result, audience);
     const journey = toolName === 'discover_adventures' && result?.structuredContent?.adventures?.length
       ? {
         id: require('node:crypto').randomUUID(),
@@ -294,11 +441,15 @@ async function invokeWithAnalytics(toolName, handler, args, extra, options = {})
         handles: outcome.handles,
       } : undefined;
       return {
-        ...result,
-        _meta: { ...result._meta, wkndJourney: journey, ...(edge ? { wkndEdge: edge } : {}) },
+        ...decorated,
+        _meta: {
+          ...decorated._meta,
+          wkndJourney: journey,
+          ...(edge ? { wkndEdge: edge } : {}),
+        },
       };
     }
-    return result;
+    return decorated;
   } catch (err) {
     const errorClass = (err && err.constructor && err.constructor.name) || 'Error';
     await report({
@@ -325,4 +476,7 @@ module.exports = {
   FALLBACK_DATASTREAM_ID,
   FALLBACK_ORG_ID,
   FALLBACK_XDM_TENANT,
+  audienceSignal,
+  collectAudienceSignal,
+  withAudienceStatus,
 };

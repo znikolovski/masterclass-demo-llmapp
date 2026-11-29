@@ -214,10 +214,12 @@ function personBindingFrom(dto, now = Date.now()) {
 }
 
 async function readPersonBinding(extra, op) {
-  if (!['person-status', 'person-binding'].includes(op)) return null;
+  if (!['person-status', 'person-binding'].includes(op)) return { consent: 'unknown', binding: null };
   try {
     const principal = requireShopper(extra);
-    if (verifiedResource(extra?.authInfo) !== MCP_RESOURCE) return null;
+    if (verifiedResource(extra?.authInfo) !== MCP_RESOURCE) {
+      return { consent: 'unknown', binding: null };
+    }
     const response = await fetch(PERSON_ENDPOINT, {
       method: 'POST',
       headers: {
@@ -232,22 +234,43 @@ async function readPersonBinding(extra, op) {
       redirect: 'error',
       signal: AbortSignal.timeout(OFFER_READ_TIMEOUT_MS),
     });
-    if (!response.ok) return null;
-    return personBindingFrom(await response.json());
+    if (!response.ok) return { consent: 'unknown', binding: null };
+    const dto = await response.json();
+    const binding = personBindingFrom(dto);
+    return {
+      consent: binding ? 'granted' : (
+        ['absent', 'withdrawn', 'pending'].includes(dto?.consent) ? dto.consent : 'unknown'
+      ),
+      binding,
+    };
   } catch {
-    return null;
+    return { consent: 'unknown', binding: null };
   }
 }
 
 /** Restore only an existing grant, then recheck its authoritative alias and generation. */
 async function restorePersonBinding(extra) {
   const before = await readPersonBinding(extra, 'person-binding');
-  if (!before) return null;
+  if (!before.binding) return null;
   const after = await readPersonBinding(extra, 'person-status');
-  if (!after || after.personAlias !== before.personAlias
-    || after.consentGeneration !== before.consentGeneration
-    || Date.now() >= Date.parse(before.expiresAt)
-    || Date.now() >= Date.parse(after.expiresAt)) return null;
+  if (!after.binding || after.binding.personAlias !== before.binding.personAlias
+    || after.binding.consentGeneration !== before.binding.consentGeneration
+    || Date.now() >= Date.parse(before.binding.expiresAt)
+    || Date.now() >= Date.parse(after.binding.expiresAt)) return null;
+  return after.binding;
+}
+
+async function audienceConsent(extra) {
+  if (!extra?.authInfo?.token) return { consent: 'authentication-required', binding: null };
+  const before = await readPersonBinding(extra, 'person-binding');
+  if (!before.binding) return before;
+  const after = await readPersonBinding(extra, 'person-status');
+  if (!after.binding || after.binding.personAlias !== before.binding.personAlias
+    || after.binding.consentGeneration !== before.binding.consentGeneration
+    || Date.now() >= Date.parse(before.binding.expiresAt)
+    || Date.now() >= Date.parse(after.binding.expiresAt)) {
+    return { consent: 'unknown', binding: null };
+  }
   return after;
 }
 
@@ -1132,6 +1155,7 @@ module.exports = {
   requireShopper,
   personBindingFrom,
   restorePersonBinding,
+  audienceConsent,
   graphql,
   ensureNoErrors,
   throwIfCartChanged,
